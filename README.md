@@ -1,135 +1,134 @@
 # l4s-for-ns3
-Implementation of L4S protocols (TCP Prague CCA and DualPI2 AQM) for the ns-3 simulator.
 
-In this repository we provide patches to add L4S-related codes for ns-3, including:
-- Accurate ECN to the ns-3 TCP infrastructure
-- TCP Prague as a TCP congestion control option
-- A DualPI2 AQM as a traffic-control qdisc option (currently WIP)
+DualPI2 AQM (RFC 9332) implementation and L4S support for the ns-3 simulator,
+along with a mixed-traffic evaluation scenario (TCP Prague/DCTCP + TCP Cubic).
 
-## Repository Structure
+## Repository structure
 
 ```
 l4s-for-ns3/
 ├── patches/
-│   └── l4s-implementation.patch    # Complete L4S patch for ns-3.46
+│   └── dualpi2.patch              # DualPI2 qdisc + TcpSocketBase tweaks for L4S
 ├── experiments/
-│   ├── code.cc                     # Network simulation topology
-│   ├── run-simulation.py           # Automated batch execution script
-│   ├── create_plots.ipynb          # Jupyter notebook (R kernel) used to plot the results from our first preprint
-│   └── create_master_dataset.py    # Results consolidation script
+│   ├── dctcp-cubic-test.cc        # Mixed L4S + classic simulation scenario
+│   ├── run_exps.sh                # Batch runner (bandwidth × RTT × seed)
+│   └── aggregate.py               # Aggregates per-run .dat files into CSVs
 └── README.md
 ```
 
+The previous version of this repository (TCP Prague, accurate ECN, plotting
+notebooks) is preserved in the
+[`dev`](https://github.com/GPRT/l4s-for-ns3/tree/dev) branch.
+
 ## Requirements
 
-- ns-3.46 (downloaded from [nsnam.org](https://www.nsnam.org/) or GitLab)
-- Python 3.x with pandas and numpy
+- ns-3.47
 - CMake 3.10+
-- C++17 compatible compiler (GCC 9+, Clang 10+)
+- C++17 compiler (GCC 9+, Clang 10+)
 
 ## Installation
 
-### 1. Clone ns-3.46
+### 1. Clone ns-3.47
 
 ```bash
-git clone https://gitlab.com/nsnam/ns-3-dev.git ns-3.46
-cd ns-3.46
-git checkout ns-3.46
+git clone https://gitlab.com/nsnam/ns-3-dev.git ns-3.47
+cd ns-3.47
+git checkout ns-3.47
 ```
 
-### 2. Apply the L4S patch
+### 2. Apply the patch
 
 ```bash
-git am /path/to/l4s-for-ns3/patches/l4s-implementation.patch
+git apply /path/to/l4s-for-ns3/patches/dualpi2.patch
 ```
 
-This will apply three commits:
-- DualQ Coupled PI Square queue disc implementation
-- Accurate ECN support for TCP
-- TCP Prague congestion control
+The patch adds:
+- `src/traffic-control/model/dualpi2-queue-disc.{cc,h}` — DualPI2 qdisc
+- `src/traffic-control/test/dualpi2-queue-disc-test-suite.cc` — test suite
+- `src/traffic-control/doc/dualpi2.rst` — documentation
+- Edits in `src/internet/model/tcp-socket-base.cc` to notify congestion-state
+  transitions (`CA_CWR`, `CA_OPEN`) to the congestion control module
+- Wiring in `src/traffic-control/CMakeLists.txt`
 
-### 3. Copy the simulation code
+### 3. Copy the simulation scenario
 
 ```bash
-cp /path/to/l4s-for-ns3/experiments/code.cc scratch/
+cp /path/to/l4s-for-ns3/experiments/dctcp-cubic-test.cc scratch/
 ```
 
-### 4. Configure and build ns-3
+### 4. Build
 
 ```bash
 ./ns3 configure --enable-examples --enable-tests
 ./ns3 build
 ```
 
-## Running Simulations
-
-### Single Simulation
-
-To run a single simulation:
+## Running experiments
 
 ```bash
-./ns3 run "scratch/code --pathOut=results --RngRun=0"
+cp /path/to/l4s-for-ns3/experiments/run_exps.sh .
+chmod +x run_exps.sh
+./run_exps.sh                           # with DelAck (default)
+./run_exps.sh --disableDelAck=true      # without DelAck
 ```
 
-### Batch Execution
+The runner sweeps every combination of bandwidth × RTT × seed, alternating
+scenarios per pass (so coverage grows uniformly if interrupted). A `.done`
+marker is created on success; re-running the script resumes from where it
+stopped.
 
-To run multiple simulations with different random seeds:
+### Scenarios
+
+- Bottleneck rates: **4, 12, 40, 120, 200 Mbps**
+- Base RTTs: **5, 10, 20, 50, 100 ms**
+- Seeds (RngRun): **1..30**
+
+Total: 750 runs (~14 GB with pcap disabled — the default in `run_exps.sh`).
+
+### Output
+
+Each run writes `results-dualpi2/<link>Mbps/<rtt>ms/run<N>/` with:
+
+| File | Description |
+| --- | --- |
+| `l4s-cwnd.dat`, `cubic-cwnd.dat` | Congestion window over time |
+| `l4s-rtt.dat`, `cubic-rtt.dat` | RTT samples |
+| `classic-sojourn.dat`, `l4s-sojourn.dat` | Per-queue sojourn time |
+| `queue-depth.dat` | Bottleneck queue depth |
+| `throughput.dat` | Per-flow throughput (L4S, Cubic) |
+| `marks.dat` | ECN marking events (classic / L4S) |
+| `drops.dat`, `*-retx.dat` | Drops and retransmissions |
+| `prob-classic.dat`, `prob-l4s.dat` | DualPI2 marking probabilities |
+| `l4s-alpha.dat` | DCTCP/Prague alpha estimate |
+| `ns3.log` | stdout/stderr of the ns-3 run |
+
+### Aggregating results
+
+After the runs finish, consolidate the per-run `.dat` files into CSVs
+(one row per `link, rtt, run, time, value`, with 1-second binning):
 
 ```bash
-cd /path/to/ns-3.46
-python3 /path/to/l4s-for-ns3/experiments/run-simulation.py
+python3 /path/to/l4s-for-ns3/experiments/aggregate.py \
+    --results results-dualpi2 \
+    --out ./agg \
+    --runs 30 \
+    --warm 5
 ```
 
-This will:
-- Run 30 simulations (configurable via `NUM_RUNS`)
-- Save results to `exps/results/run_X/`
-- Skip already completed runs
+This produces one CSV per metric in `./agg/` (e.g. `cwnd_l4s.csv`,
+`throughput_cubic.csv`, `qdelay.csv`, `marks_l4s.csv`, ...).
 
-### Processing Results
-
-After simulations complete, consolidate the data:
-
-```bash
-python3 /path/to/l4s-for-ns3/experiments/create_master_dataset.py
-```
-
-This generates consolidated CSV files in `exps/results/metrics/`:
-- `throughput_prague.csv`, `throughput_cubic.csv`
-- `prague_cwnd.csv`, `prague_rtt.csv`, `cubic_cwnd.csv`, `cubic_rtt.csv`
-- `queue_sojourn_l4s.csv`, `queue_sojourn_classic.csv`
-- `count_mark_l4s.csv`, `count_mark_classic.csv`
-- `queue_prob_coupled.csv`
-
-## Simulation Topology
+## Topology
 
 ```
-    1Gbps, 0ms                         1Gbps, 0ms
-n0 (Prague) -----|                 |------ n4 (Prague sink)
-                 |  rate, delay    |
-                n2 -------------- n3 (DualPI² AQM)
-                 |                 |
-n1 (Cubic)  -----|                 |------ n5 (Cubic sink)
-    1Gbps, 0ms                         1Gbps, 0ms
+   1Gbps, 0ms                              1Gbps, 0ms
+n0 (L4S)  ---|                          |--- n4 (L4S sink)
+             |   bottleneck (rate,RTT)  |
+            n2 ---------------------- n3 (DualPI2 AQM)
+             |                          |
+n1 (Cubic) --|                          |--- n5 (Cubic sink)
+   1Gbps, 0ms                              1Gbps, 0ms
 ```
 
-The bottleneck link (n2-n3) uses DualQ Coupled PI² with:
-- Separate queues for L4S and Classic traffic
-- ECN marking based on queue occupancy
-- Coupled marking probability between queues
-
-## Configuration
-
-Edit `experiments/run-simulation.py` to customize:
-- `NUM_RUNS`: Number of simulation repetitions (default: 30)
-- `OUTPUT_BASE`: Output directory path
-- `NS3_SCRIPT`: Path to the simulation script
-
-Edit `experiments/code.cc` to modify:
-- Link rates and delays
-- Queue parameters
-- Simulation duration
-- Traffic patterns
-
-## Related Papers
-
-- Pre-print: https://arxiv.org/abs/2603.20166
+The bottleneck (n2→n3) uses DualPI2 with separate L4S and classic queues
+and coupled marking probability between them.
